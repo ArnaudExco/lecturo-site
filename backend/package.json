@@ -1,0 +1,18 @@
+{
+  "name": "lecturo-site-backend",
+  "version": "0.1.0",
+  "description": "MVP - Site de validation de lecture (Le Petit Prince)",
+  "main": "server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "express-session": "^1.18.0",
+    "bcryptjs": "^2.4.3",
+    "uuid": "^9.0.1",
+    "cors": "^2.8.5"
+  }
+}

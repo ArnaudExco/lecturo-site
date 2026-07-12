@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Qui es-tu ? — Lecturo</title>
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand"><span class="logo">📖</span> Lecturo</div>
+    <a href="/index.html" class="muted" style="font-size:.85rem;">← Retour</a>
+  </header>
+  <div class="container-narrow">
+    <h2 class="center" id="familyTitle">Qui es-tu ?</h2>
+    <div id="childrenGrid" class="grid grid-2 mt-24"></div>
+  </div>
+
+  <script src="/js/api.js"></script>
+  <script>
+    const familyId = sessionStorage.getItem('familyId');
+    const children = JSON.parse(sessionStorage.getItem('children') || '[]');
+    document.getElementById('familyTitle').textContent = `Qui es-tu, dans la famille ${sessionStorage.getItem('familyName') || ''} ?`;
+    const grid = document.getElementById('childrenGrid');
+    if (!familyId || children.length === 0) {
+      grid.innerHTML = '<p class="muted center">Aucun profil enfant trouvé pour ce code.</p>';
+    }
+    children.forEach((c) => {
+      const div = document.createElement('div');
+      div.className = 'child-choice';
+      div.innerHTML = `<span class="avatar">${c.avatar || '⭐'}</span><span>${c.name}</span>`;
+      div.onclick = async () => {
+        try {
+          await API.post('/api/auth/child-login', { familyId, childId: c.id });
+          window.location.href = '/child.html';
+        } catch (e) {
+          alert(e.message);
+        }
+      };
+      grid.appendChild(div);
+    });
+  </script>
+</body>
+</html>

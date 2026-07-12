@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lecturo — Vérifie ta lecture</title>
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand"><span class="logo">📖</span> Lecturo</div>
+  </header>
+
+  <div class="container-narrow">
+    <div class="center mb-24">
+      <h1 style="margin-bottom:6px;">Bienvenue !</h1>
+      <p class="muted">Le site qui vérifie qu'on a vraiment lu son livre.</p>
+    </div>
+
+    <div class="card mb-16">
+      <h3 style="margin-top:0;">👦👧 Je suis un enfant</h3>
+      <p class="muted" style="font-size:.9rem;">Entre le code de ta famille pour retrouver ton défi.</p>
+      <div class="field">
+        <label>Code PIN familial</label>
+        <input type="text" id="pinInput" inputmode="numeric" maxlength="8" placeholder="••••">
+      </div>
+      <div id="pinError"></div>
+      <button class="btn btn-primary btn-block" onclick="submitPin()">Continuer</button>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0;">🧑‍💼 Je suis un parent</h3>
+      <p class="muted" style="font-size:.9rem;">Connecte-toi pour gérer les défis et récompenses.</p>
+      <a class="btn btn-outline btn-block" href="/login-parent.html">Connexion parent</a>
+      <a href="/register-parent.html" class="btn-block" style="display:block;text-align:center;margin-top:10px;font-size:.9rem;">Créer un compte famille</a>
+    </div>
+  </div>
+
+  <script src="/js/api.js"></script>
+  <script>
+    async function submitPin() {
+      const pin = document.getElementById('pinInput').value.trim();
+      const errBox = document.getElementById('pinError');
+      errBox.innerHTML = '';
+      if (!pin) return;
+      try {
+        const data = await API.post('/api/auth/family-pin', { pin });
+        sessionStorage.setItem('familyId', data.familyId);
+        sessionStorage.setItem('familyName', data.familyName);
+        sessionStorage.setItem('children', JSON.stringify(data.children));
+        window.location.href = '/choose-child.html';
+      } catch (e) {
+        errBox.innerHTML = `<div class="error-box">${e.message}</div>`;
+      }
+    }
+    document.getElementById('pinInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') submitPin();
+    });
+  </script>
+</body>
+</html>

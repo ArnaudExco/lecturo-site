@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Espace parent — Lecturo</title>
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand"><span class="logo">📖</span> Lecturo <span class="muted" style="font-weight:400;font-size:.8rem;">— espace parent</span></div>
+    <div class="flex gap-12">
+      <span class="muted" id="familyNameLabel" style="font-size:.85rem;"></span>
+      <button class="btn btn-outline" style="padding:8px 16px;" onclick="logout()">Déconnexion</button>
+    </div>
+  </header>
+
+  <div class="container">
+    <div class="tabs">
+      <div class="tab active" data-tab="dashboard">Tableau de bord</div>
+      <div class="tab" data-tab="new-challenge">Nouveau défi</div>
+      <div class="tab" data-tab="attempts">Tentatives</div>
+      <div class="tab" data-tab="rewards">Récompenses</div>
+      <div class="tab" data-tab="children">Enfants</div>
+    </div>
+
+    <div id="tab-dashboard" class="tab-panel"></div>
+    <div id="tab-new-challenge" class="tab-panel" style="display:none;"></div>
+    <div id="tab-attempts" class="tab-panel" style="display:none;"></div>
+    <div id="tab-rewards" class="tab-panel" style="display:none;"></div>
+    <div id="tab-children" class="tab-panel" style="display:none;"></div>
+
+    <div id="attemptDetailModal"></div>
+  </div>
+
+  <script src="/js/api.js"></script>
+  <script src="/js/parent.js"></script>
+</body>
+</html>

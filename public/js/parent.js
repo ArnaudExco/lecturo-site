@@ -1,0 +1,297 @@
+let STATE = { children: [], books: [], challenges: [], rewards: [], rewardsCatalog: [] };
+
+async function boot() {
+  try {
+    const me = await API.get('/api/auth/me');
+    if (me.role !== 'parent') { window.location.href = '/login-parent.html'; return; }
+    document.getElementById('familyNameLabel').textContent = me.family.name;
+  } catch (e) { window.location.href = '/login-parent.html'; return; }
+
+  document.querySelectorAll('.tab').forEach((tabEl) => {
+    tabEl.addEventListener('click', () => switchTab(tabEl.dataset.tab));
+  });
+
+  await refreshAll();
+  renderDashboard();
+}
+
+async function refreshAll() {
+  [STATE.children, STATE.books, STATE.challenges, STATE.rewards, STATE.rewardsCatalog] = await Promise.all([
+    API.get('/api/parent/children'),
+    API.get('/api/parent/books'),
+    API.get('/api/parent/challenges'),
+    API.get('/api/parent/rewards'),
+    API.get('/api/parent/rewards-catalog'),
+  ]);
+}
+
+function switchTab(tab) {
+  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === tab));
+  document.querySelectorAll('.tab-panel').forEach((p) => (p.style.display = 'none'));
+  document.getElementById('tab-' + tab).style.display = 'block';
+  if (tab === 'dashboard') renderDashboard();
+  if (tab === 'new-challenge') renderNewChallenge();
+  if (tab === 'attempts') renderAttempts();
+  if (tab === 'rewards') renderRewards();
+  if (tab === 'children') renderChildren();
+}
+
+async function logout() {
+  await API.post('/api/auth/logout');
+  window.location.href = '/index.html';
+}
+
+// ---------------------------------------------------------------
+// TABLEAU DE BORD
+// ---------------------------------------------------------------
+function renderDashboard() {
+  const el = document.getElementById('tab-dashboard');
+  if (STATE.children.length === 0) {
+    el.innerHTML = `<div class="card center"><p>Vous n'avez pas encore ajouté d'enfant.</p>
+      <button class="btn btn-primary" onclick="switchTab('children')">Ajouter un enfant</button></div>`;
+    return;
+  }
+  if (STATE.challenges.length === 0) {
+    el.innerHTML = `<div class="card center"><p>Aucun défi créé pour le moment.</p>
+      <button class="btn btn-primary" onclick="switchTab('new-challenge')">Créer un défi de lecture</button></div>`;
+    return;
+  }
+  el.innerHTML = `<div class="grid grid-2">${STATE.challenges.map(challengeCardHtml).join('')}</div>`;
+}
+
+function challengeCardHtml(c) {
+  const progressPct = c.bestScore != null ? Math.round((c.bestScore / c.totalQuestions) * 100) : 0;
+  return `
+  <div class="card">
+    <div class="flex-between mb-8">
+      <strong>${c.child ? c.child.avatar + ' ' + c.child.name : '—'}</strong>
+      <span class="pill ${statusPillClass(c.status)}">${statusLabel(c.status)}</span>
+    </div>
+    <div style="font-weight:700;font-size:1.05rem;">${c.book ? c.book.title : '—'}</div>
+    <div class="muted" style="font-size:.85rem;margin-bottom:12px;">${c.book ? c.book.author : ''}</div>
+    <div class="progress-track mb-8"><div class="progress-fill" style="width:${progressPct}%;"></div></div>
+    <div class="flex-between muted" style="font-size:.82rem;">
+      <span>Meilleur score : ${c.bestScore != null ? c.bestScore + '/' + c.totalQuestions : '—'} (seuil ${c.passThreshold}/${c.totalQuestions})</span>
+      <span>${c.attemptsCount} tentative(s)</span>
+    </div>
+    <div class="muted mt-8" style="font-size:.82rem;">Récompense : ${c.reward ? c.reward.title : '—'} · Échéance : ${c.deadline ? new Date(c.deadline).toLocaleDateString('fr-FR') : '—'}</div>
+    <button class="btn btn-outline btn-block mt-16" onclick="switchTab('attempts'); setTimeout(()=>filterAttemptsByChallenge('${c.id}'),0)">Voir les tentatives</button>
+  </div>`;
+}
+
+// ---------------------------------------------------------------
+// NOUVEAU DÉFI
+// ---------------------------------------------------------------
+function renderNewChallenge() {
+  const el = document.getElementById('tab-new-challenge');
+  el.innerHTML = `
+  <div class="card" style="max-width:560px;">
+    <h3 style="margin-top:0;">Créer un nouveau défi de lecture</h3>
+    <div id="ncError"></div>
+    <div class="field"><label>Enfant</label>
+      <select id="ncChild">${STATE.children.map((c) => `<option value="${c.id}">${c.avatar} ${c.name}</option>`).join('')}</select>
+    </div>
+    <div class="field"><label>Livre</label>
+      <select id="ncBook">${STATE.books.map((b) => `<option value="${b.id}">${b.title} — ${b.author}</option>`).join('')}</select>
+    </div>
+    <div class="grid grid-2">
+      <div class="field"><label>Nombre de questions</label><input type="number" id="ncTotal" value="20" min="10" max="40"></div>
+      <div class="field"><label>Score minimum pour réussir</label><input type="number" id="ncThreshold" value="16" min="1" max="40"></div>
+    </div>
+    <div class="grid grid-2">
+      <div class="field"><label>Date limite</label><input type="date" id="ncDeadline"></div>
+      <div class="field"><label>Tentatives maximum</label><input type="number" id="ncMaxAttempts" value="3" min="1" max="10"></div>
+    </div>
+    <div class="field"><label>Délai entre deux tentatives (heures)</label><input type="number" id="ncCooldown" value="24" min="0" max="240"></div>
+    <div class="field"><label>Récompense</label>
+      <select id="ncReward">
+        <option value="">— Choisir dans le catalogue —</option>
+        ${STATE.rewardsCatalog.map((r) => `<option value="${r.id}">${r.title}</option>`).join('')}
+      </select>
+    </div>
+    <button class="btn btn-primary btn-block" onclick="createChallenge()">Créer le défi</button>
+  </div>`;
+}
+
+async function createChallenge() {
+  const errBox = document.getElementById('ncError');
+  errBox.innerHTML = '';
+  try {
+    let rewardId = document.getElementById('ncReward').value || null;
+    if (rewardId) {
+      const catalogItem = STATE.rewardsCatalog.find((r) => r.id === rewardId);
+      const childId = document.getElementById('ncChild').value;
+      const bookTitle = STATE.books.find((b) => b.id === document.getElementById('ncBook').value)?.title;
+      const created = await API.post('/api/parent/rewards', {
+        catalogId: catalogItem.id,
+        title: catalogItem.title,
+        type: catalogItem.type,
+        value: catalogItem.suggestedValue,
+        imageUrl: catalogItem.imageUrl,
+        conditions: `Débloqué si le seuil de réussite est atteint sur "${bookTitle}".`,
+      });
+      rewardId = created.id;
+    }
+    await API.post('/api/parent/challenges', {
+      childId: document.getElementById('ncChild').value,
+      bookId: document.getElementById('ncBook').value,
+      totalQuestions: Number(document.getElementById('ncTotal').value),
+      passThreshold: Number(document.getElementById('ncThreshold').value),
+      deadline: document.getElementById('ncDeadline').value ? new Date(document.getElementById('ncDeadline').value).toISOString() : null,
+      maxAttempts: Number(document.getElementById('ncMaxAttempts').value),
+      cooldownHours: Number(document.getElementById('ncCooldown').value),
+      rewardId,
+    });
+    await refreshAll();
+    switchTab('dashboard');
+  } catch (e) {
+    errBox.innerHTML = `<div class="error-box">${e.message}</div>`;
+  }
+}
+
+// ---------------------------------------------------------------
+// TENTATIVES
+// ---------------------------------------------------------------
+let attemptsCache = [];
+let currentAttemptFilter = null;
+
+async function renderAttempts() {
+  const el = document.getElementById('tab-attempts');
+  el.innerHTML = `<div class="card"><p class="muted">Chargement…</p></div>`;
+  attemptsCache = await API.get('/api/parent/attempts');
+  paintAttempts();
+}
+
+function filterAttemptsByChallenge(challengeId) {
+  currentAttemptFilter = challengeId;
+  paintAttempts();
+}
+
+function paintAttempts() {
+  const el = document.getElementById('tab-attempts');
+  let list = attemptsCache;
+  if (currentAttemptFilter) list = list.filter((a) => a.challengeId === currentAttemptFilter);
+
+  if (list.length === 0) {
+    el.innerHTML = `<div class="card center muted">Aucune tentative enregistrée pour le moment.</div>`;
+    return;
+  }
+
+  const rows = list.map((a) => {
+    const challenge = STATE.challenges.find((c) => c.id === a.challengeId);
+    return `<tr>
+      <td>${challenge && challenge.child ? challenge.child.avatar + ' ' + challenge.child.name : '—'}</td>
+      <td>${challenge && challenge.book ? challenge.book.title : '—'}</td>
+      <td>${fmtDate(a.startedAt)}</td>
+      <td><span class="pill ${statusPillClass(a.status)}">${statusLabel(a.status)}</span></td>
+      <td>${a.score != null ? a.score + '/' + a.totalQuestions : '—'}</td>
+      <td>${a.correctCount} ✅ / ${a.incorrectCount} ❌ / ${a.unansweredCount} ⬜</td>
+      <td><button class="btn btn-outline" style="padding:6px 14px;font-size:.82rem;" onclick="openAttemptDetail('${a.id}')">Détail</button></td>
+    </tr>`;
+  }).join('');
+
+  el.innerHTML = `
+    <div class="card">
+      <div class="flex-between mb-16">
+        <h3 style="margin:0;">Historique des tentatives</h3>
+        ${currentAttemptFilter ? `<button class="btn btn-outline" style="padding:6px 14px;" onclick="filterAttemptsByChallenge(null)">Voir tout</button>` : ''}
+      </div>
+      <table>
+        <thead><tr><th>Enfant</th><th>Livre</th><th>Date</th><th>Statut</th><th>Score</th><th>Détail</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+}
+
+async function openAttemptDetail(attemptId) {
+  const detail = await API.get(`/api/parent/attempts/${attemptId}`);
+  const modal = document.getElementById('attemptDetailModal');
+  const rows = detail.questions.map((q, idx) => {
+    const answer = detail.answers[idx];
+    const given = answer.choiceIndex != null ? q.choices[answer.choiceIndex] : '(non répondu)';
+    const correct = q.choices[q.correctIndex];
+    const ok = answer.correct === true;
+    return `<div class="card mb-16" style="border-left:4px solid ${answer.correct == null ? '#ccc' : ok ? 'var(--success)' : 'var(--danger)'};">
+      <div class="muted" style="font-size:.78rem;">${q.chapterZone} · ${q.type} · ${q.difficulty}</div>
+      <div style="font-weight:600;margin:6px 0;">${idx + 1}. ${q.statement}</div>
+      <div style="font-size:.9rem;">Réponse de l'enfant : <strong>${given}</strong> ${answer.correct == null ? '' : ok ? '✅' : '❌'}</div>
+      ${!ok ? `<div style="font-size:.9rem;">Bonne réponse : <strong>${correct}</strong></div>` : ''}
+      <div class="muted" style="font-size:.82rem;margin-top:6px;">${q.explanation}</div>
+      ${answer.timeSpentSeconds ? `<div class="muted" style="font-size:.78rem;">Temps passé : ${answer.timeSpentSeconds}s</div>` : ''}
+    </div>`;
+  }).join('');
+
+  modal.innerHTML = `
+    <div style="position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:50;display:flex;justify-content:center;align-items:flex-start;padding:40px 16px;overflow:auto;" onclick="if(event.target===this) closeAttemptDetail()">
+      <div style="background:var(--bg);border-radius:20px;max-width:720px;width:100%;padding:28px;">
+        <div class="flex-between mb-16">
+          <div>
+            <h3 style="margin:0;">Détail de la tentative</h3>
+            <div class="muted" style="font-size:.85rem;">${fmtDate(detail.startedAt)} — statut : ${statusLabel(detail.status)}${detail.score != null ? ` — score ${detail.score}/${detail.answers.length}` : ''}</div>
+          </div>
+          <button class="btn btn-outline" onclick="closeAttemptDetail()">Fermer</button>
+        </div>
+        ${rows}
+      </div>
+    </div>`;
+}
+function closeAttemptDetail() { document.getElementById('attemptDetailModal').innerHTML = ''; }
+
+// ---------------------------------------------------------------
+// RÉCOMPENSES
+// ---------------------------------------------------------------
+function renderRewards() {
+  const el = document.getElementById('tab-rewards');
+  if (STATE.rewards.length === 0) {
+    el.innerHTML = `<div class="card center muted">Aucune récompense créée pour le moment. Elles sont créées lors de la création d'un défi.</div>`;
+    return;
+  }
+  el.innerHTML = `<div class="grid grid-2">${STATE.rewards.map((r) => `
+    <div class="reward-card">
+      <div class="icon">🎁</div>
+      <div style="flex:1;">
+        <div style="font-weight:700;">${r.title}</div>
+        <div class="muted" style="font-size:.82rem;">${r.conditions || ''}</div>
+        <span class="pill ${r.status === 'debloquee' ? 'pill-reussi' : r.status === 'remise' ? 'pill-neutral' : 'pill-encours'}">${{
+          prevue: 'Prévue', verrouillee: 'Verrouillée', debloquee: 'Débloquée', remise: 'Remise', annulee: 'Annulée', remplacee: 'Remplacée',
+        }[r.status] || r.status}</span>
+      </div>
+      ${r.status === 'debloquee' ? `<button class="btn btn-primary" style="padding:8px 14px;font-size:.82rem;" onclick="markRewardDelivered('${r.id}')">Marquer comme remise</button>` : ''}
+    </div>`).join('')}</div>`;
+}
+async function markRewardDelivered(id) {
+  await API.post(`/api/parent/rewards/${id}/mark-delivered`);
+  STATE.rewards = await API.get('/api/parent/rewards');
+  renderRewards();
+}
+
+// ---------------------------------------------------------------
+// ENFANTS
+// ---------------------------------------------------------------
+function renderChildren() {
+  const el = document.getElementById('tab-children');
+  el.innerHTML = `
+    <div class="grid grid-2">
+      ${STATE.children.map((c) => `<div class="card center"><div style="font-size:2rem;">${c.avatar}</div><strong>${c.name}</strong></div>`).join('')}
+      <div class="card">
+        <h4 style="margin-top:0;">Ajouter un enfant</h4>
+        <div class="field"><label>Prénom</label><input id="newChildName" type="text"></div>
+        <div class="field"><label>Âge</label><input id="newChildAge" type="number" min="6" max="17"></div>
+        <div class="field"><label>Avatar (emoji)</label><input id="newChildAvatar" type="text" value="⭐" maxlength="2"></div>
+        <button class="btn btn-primary btn-block" onclick="addChild()">Ajouter</button>
+      </div>
+    </div>`;
+}
+async function addChild() {
+  const name = document.getElementById('newChildName').value.trim();
+  if (!name) return;
+  await API.post('/api/parent/children', {
+    name,
+    age: Number(document.getElementById('newChildAge').value) || null,
+    avatar: document.getElementById('newChildAvatar').value || '⭐',
+  });
+  STATE.children = await API.get('/api/parent/children');
+  renderChildren();
+}
+
+boot();
