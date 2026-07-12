@@ -189,6 +189,23 @@ app.post("/api/parent/rewards/:id/mark-delivered", requireParent, async (req, re
   res.json(result);
 });
 
+// Modifier une récompense existante (titre, type, valeur, conditions, image)
+const EDITABLE_REWARD_FIELDS = ["title", "type", "value", "imageUrl", "conditions"];
+app.patch("/api/parent/rewards/:id", requireParent, async (req, res) => {
+  const result = await mutate((data) => {
+    const reward = data.rewards.find((r) => r.id === req.params.id && r.familyId === req.session.familyId);
+    if (!reward) return { error: 404 };
+    for (const field of EDITABLE_REWARD_FIELDS) {
+      if (req.body && Object.prototype.hasOwnProperty.call(req.body, field) && req.body[field] !== undefined) {
+        reward[field] = req.body[field];
+      }
+    }
+    return { reward };
+  });
+  if (result.error === 404) return res.status(404).json({ error: "Récompense introuvable." });
+  res.json(result.reward);
+});
+
 // Créer un défi (challenge)
 app.post("/api/parent/challenges", requireParent, async (req, res) => {
   const { childId, bookId, totalQuestions, passThreshold, deadline, maxAttempts, cooldownHours, rewardId } = req.body || {};
@@ -279,6 +296,25 @@ app.post("/api/parent/challenges/:id/reset-attempts", requireParent, async (req,
   });
   if (result.error === 404) return res.status(404).json({ error: "Défi introuvable." });
   res.json(result.challenge);
+});
+
+// Supprimer définitivement un défi. Refusé s'il a déjà des tentatives enregistrées
+// (on ne veut jamais perdre l'historique d'une tentative réelle) — dans ce cas,
+// on suggère l'archivage à la place.
+app.delete("/api/parent/challenges/:id", requireParent, async (req, res) => {
+  const db = readDb();
+  const challenge = db.challenges.find((c) => c.id === req.params.id && c.familyId === req.session.familyId);
+  if (!challenge) return res.status(404).json({ error: "Défi introuvable." });
+  const hasAttempts = db.quiz_attempts.some((a) => a.challengeId === challenge.id);
+  if (hasAttempts) {
+    return res.status(409).json({
+      error: "Ce défi a déjà des tentatives enregistrées et ne peut pas être supprimé (pour ne jamais perdre l'historique). Utilise plutôt \"Archiver\".",
+    });
+  }
+  await mutate((data) => {
+    data.challenges = data.challenges.filter((c) => c.id !== req.params.id);
+  });
+  res.json({ ok: true });
 });
 
 function enrichChallenge(db, challenge) {

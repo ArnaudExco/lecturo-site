@@ -82,8 +82,28 @@ function challengeCardHtml(c) {
       ${c.status === 'archive'
         ? `<button class="btn btn-outline" style="padding:8px;font-size:.82rem;" onclick="reactivateChallenge('${c.id}')">Réactiver</button>`
         : `<button class="btn btn-outline" style="padding:8px;font-size:.82rem;" onclick="archiveChallenge('${c.id}')">Archiver</button>`}
+      <button class="btn btn-outline" style="padding:8px;font-size:.82rem;color:var(--danger);border-color:#EBC9BE;" onclick="deleteChallenge('${c.id}')">Supprimer</button>
     </div>
   </div>`;
+}
+
+async function deleteChallenge(id) {
+  if (!confirm("Supprimer définitivement ce défi ? Cette action est irréversible.")) return;
+  try {
+    await api(`/api/parent/challenges/${id}`, { method: 'DELETE' });
+    await refreshAll();
+    renderDashboard();
+  } catch (e) {
+    if (e.status === 409) {
+      if (confirm(e.message + "\n\nVeux-tu l'archiver à la place ?")) {
+        await API.post(`/api/parent/challenges/${id}/archive`);
+        await refreshAll();
+        renderDashboard();
+      }
+    } else {
+      alert(e.message);
+    }
+  }
 }
 
 async function archiveChallenge(id) {
@@ -125,7 +145,27 @@ function openEditChallenge(id) {
           <div class="field"><label>Tentatives maximum</label><input type="number" id="ecMaxAttempts" value="${c.maxAttempts}" min="1" max="10"></div>
         </div>
         <div class="field"><label>Délai entre deux tentatives (heures)</label><input type="number" id="ecCooldown" value="${c.cooldownHours}" min="0" max="240"></div>
-        <button class="btn btn-primary btn-block" onclick="saveEditChallenge('${c.id}')">Enregistrer</button>
+
+        <hr style="border:none;border-top:1px solid var(--border);margin:20px 0;">
+        <h4 style="margin:0 0 12px;">Récompense</h4>
+
+        <div class="field">
+          <label>Titre de la récompense</label>
+          <input type="text" id="ecRewardTitle" value="${c.reward ? c.reward.title.replace(/"/g, '&quot;') : ''}" placeholder="Ex : 20 €, sortie cinéma...">
+        </div>
+        <div class="field">
+          <label>Conditions (affichées au parent uniquement)</label>
+          <input type="text" id="ecRewardConditions" value="${c.reward ? (c.reward.conditions || '').replace(/"/g, '&quot;') : ''}" placeholder="Ex : débloqué si 16/20 atteint avant le...">
+        </div>
+        <div class="field">
+          <label>Ou remplacer entièrement par une récompense du catalogue</label>
+          <select id="ecRewardCatalog">
+            <option value="">— Garder / modifier la récompense ci-dessus —</option>
+            ${STATE.rewardsCatalog.map((r) => `<option value="${r.id}">${r.title}</option>`).join('')}
+          </select>
+        </div>
+
+        <button class="btn btn-primary btn-block mt-16" onclick="saveEditChallenge('${c.id}')">Enregistrer</button>
       </div>
     </div>`;
 }
@@ -133,12 +173,51 @@ function openEditChallenge(id) {
 async function saveEditChallenge(id) {
   const errBox = document.getElementById('editError');
   try {
+    const c = STATE.challenges.find((x) => x.id === id);
+    let rewardId = c.rewardId;
+
+    const catalogChoice = document.getElementById('ecRewardCatalog').value;
+    if (catalogChoice) {
+      // Remplacement complet par une récompense du catalogue
+      const catalogItem = STATE.rewardsCatalog.find((r) => r.id === catalogChoice);
+      const created = await API.post('/api/parent/rewards', {
+        catalogId: catalogItem.id,
+        title: catalogItem.title,
+        type: catalogItem.type,
+        value: catalogItem.suggestedValue,
+        imageUrl: catalogItem.imageUrl,
+        conditions: c.reward ? c.reward.conditions : '',
+      });
+      rewardId = created.id;
+    } else if (c.reward) {
+      // Édition du titre/conditions de la récompense actuelle
+      const newTitle = document.getElementById('ecRewardTitle').value.trim();
+      const newConditions = document.getElementById('ecRewardConditions').value.trim();
+      if (newTitle && (newTitle !== c.reward.title || newConditions !== (c.reward.conditions || ''))) {
+        await api(`/api/parent/rewards/${c.reward.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ title: newTitle, conditions: newConditions }),
+        });
+      }
+    } else {
+      // Pas de récompense existante : on en crée une simple si un titre a été saisi
+      const newTitle = document.getElementById('ecRewardTitle').value.trim();
+      if (newTitle) {
+        const created = await API.post('/api/parent/rewards', {
+          title: newTitle,
+          conditions: document.getElementById('ecRewardConditions').value.trim(),
+        });
+        rewardId = created.id;
+      }
+    }
+
     const payload = {
       totalQuestions: Number(document.getElementById('ecTotal').value),
       passThreshold: Number(document.getElementById('ecThreshold').value),
       deadline: document.getElementById('ecDeadline').value ? new Date(document.getElementById('ecDeadline').value).toISOString() : null,
       maxAttempts: Number(document.getElementById('ecMaxAttempts').value),
       cooldownHours: Number(document.getElementById('ecCooldown').value),
+      rewardId,
     };
     await api(`/api/parent/challenges/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
     closeAttemptDetail();
@@ -174,10 +253,15 @@ function renderNewChallenge() {
     </div>
     <div class="field"><label>Délai entre deux tentatives (heures)</label><input type="number" id="ncCooldown" value="24" min="0" max="240"></div>
     <div class="field"><label>Récompense</label>
-      <select id="ncReward">
+      <select id="ncReward" onchange="document.getElementById('ncCustomRewardBox').style.display = this.value === 'custom' ? 'block' : 'none';">
         <option value="">— Choisir dans le catalogue —</option>
         ${STATE.rewardsCatalog.map((r) => `<option value="${r.id}">${r.title}</option>`).join('')}
+        <option value="custom">✏️ Récompense personnalisée…</option>
       </select>
+    </div>
+    <div id="ncCustomRewardBox" style="display:none;">
+      <div class="field"><label>Titre de la récompense</label><input type="text" id="ncCustomTitle" placeholder="Ex : Sortie au parc d'attractions"></div>
+      <div class="field"><label>Conditions (optionnel, visible parent uniquement)</label><input type="text" id="ncCustomConditions" placeholder="Ex : à programmer un week-end de ton choix"></div>
     </div>
     <button class="btn btn-primary btn-block" onclick="createChallenge()">Créer le défi</button>
   </div>`;
@@ -187,10 +271,18 @@ async function createChallenge() {
   const errBox = document.getElementById('ncError');
   errBox.innerHTML = '';
   try {
-    let rewardId = document.getElementById('ncReward').value || null;
-    if (rewardId) {
-      const catalogItem = STATE.rewardsCatalog.find((r) => r.id === rewardId);
-      const childId = document.getElementById('ncChild').value;
+    const rewardChoice = document.getElementById('ncReward').value;
+    let rewardId = null;
+    if (rewardChoice === 'custom') {
+      const title = document.getElementById('ncCustomTitle').value.trim();
+      if (!title) { errBox.innerHTML = `<div class="error-box">Indique un titre pour la récompense personnalisée.</div>`; return; }
+      const created = await API.post('/api/parent/rewards', {
+        title,
+        conditions: document.getElementById('ncCustomConditions').value.trim(),
+      });
+      rewardId = created.id;
+    } else if (rewardChoice) {
+      const catalogItem = STATE.rewardsCatalog.find((r) => r.id === rewardChoice);
       const bookTitle = STATE.books.find((b) => b.id === document.getElementById('ncBook').value)?.title;
       const created = await API.post('/api/parent/rewards', {
         catalogId: catalogItem.id,
