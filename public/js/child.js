@@ -21,7 +21,16 @@ async function childLogout() {
 async function renderDashboard() {
   const app = document.getElementById('app');
   app.innerHTML = `<p class="muted center">Chargement de ton défi…</p>`;
-  const challenges = await API.get('/api/child/challenges');
+  let challenges;
+  try {
+    challenges = await API.get('/api/child/challenges');
+  } catch (e) {
+    app.innerHTML = `<div class="card center">
+      <div class="error-box">${e.message || "Impossible de charger ton défi."}</div>
+      <button class="btn btn-primary btn-block mt-16" onclick="renderDashboard()">Réessayer</button>
+    </div>`;
+    return;
+  }
 
   if (challenges.length === 0) {
     app.innerHTML = `<div class="card center">
@@ -31,13 +40,26 @@ async function renderDashboard() {
     return;
   }
 
-  const c = challenges[0]; // MVP : un défi actif à la fois
+  if (challenges.length === 1) {
+    app.innerHTML = challengeDetailHtml(challenges[0], false, 'start-btn-0');
+    document.getElementById('start-btn-0').addEventListener('click', () => startQuiz(challenges[0]));
+    return;
+  }
+
+  // Plusieurs défis actifs : liste de cartes, chacune avec son propre bouton
+  app.innerHTML = `<h2 class="center mb-16">Tes défis</h2>` +
+    challenges.map((c, idx) => `<div class="mb-16">${challengeDetailHtml(c, true, 'start-btn-' + idx)}</div>`).join('');
+  challenges.forEach((c, idx) => {
+    document.getElementById(`start-btn-${idx}`).addEventListener('click', () => startQuiz(c));
+  });
+}
+
+function challengeDetailHtml(c, compact, btnId) {
   const progressPct = c.bestScore != null ? Math.round((c.bestScore / c.totalQuestions) * 100) : 0;
   const deadlineStr = c.deadline ? new Date(c.deadline).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long' }) : null;
-
-  app.innerHTML = `
+  return `
     <div class="card center">
-      <div style="font-size:3rem;">📖</div>
+      <div style="font-size:${compact ? '2.2rem' : '3rem'};">📖</div>
       <h2 style="margin:6px 0 0;">${c.book.title}</h2>
       <div class="muted mb-16">${c.book.author}</div>
 
@@ -55,11 +77,9 @@ async function renderDashboard() {
         </div>
       </div>
 
-      <button class="btn btn-primary btn-lg btn-block" id="startBtn">Commencer le quiz</button>
+      <button class="btn btn-primary btn-lg btn-block" id="${btnId}">Commencer le quiz</button>
       <div class="muted mt-16" style="font-size:.8rem;">${c.attemptsCount}/${c.maxAttempts} tentative(s) utilisée(s)</div>
     </div>`;
-
-  document.getElementById('startBtn').addEventListener('click', () => startQuiz(c));
 }
 
 async function startQuiz(challenge) {
@@ -160,11 +180,23 @@ async function nextQuestion() {
   }
 }
 
-async function finishQuiz() {
+async function finishQuiz(attempt = 1) {
   const app = document.getElementById('app');
   app.innerHTML = `<p class="muted center">Correction en cours…</p>`;
-  const result = await API.post(`/api/child/attempts/${currentAttempt.id}/finish`);
-  renderResult(result);
+  try {
+    const result = await API.post(`/api/child/attempts/${currentAttempt.id}/finish`);
+    renderResult(result);
+  } catch (e) {
+    if (attempt < 3) {
+      await new Promise((r) => setTimeout(r, 1500));
+      return finishQuiz(attempt + 1);
+    }
+    app.innerHTML = `<div class="card center">
+      <div style="font-size:2.4rem;">😕</div>
+      <div class="error-box">${e.message || "La correction n'a pas pu se terminer."}</div>
+      <button class="btn btn-primary btn-block mt-16" onclick="finishQuiz()">Réessayer</button>
+    </div>`;
+  }
 }
 
 function renderResult(result) {

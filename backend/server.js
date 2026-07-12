@@ -223,11 +223,73 @@ app.get("/api/parent/challenges", requireParent, (req, res) => {
   res.json(enriched);
 });
 
+// Modifier un défi existant (seuls les champs fournis sont mis à jour).
+// Ne permet pas de changer le nombre de questions déjà tirées d'une tentative en cours,
+// seulement les paramètres du défi lui-même (seuil, échéance, tentatives, cooldown, récompense).
+const EDITABLE_CHALLENGE_FIELDS = ["passThreshold", "deadline", "maxAttempts", "cooldownHours", "rewardId", "totalQuestions"];
+app.patch("/api/parent/challenges/:id", requireParent, async (req, res) => {
+  const result = await mutate((data) => {
+    const challenge = data.challenges.find((c) => c.id === req.params.id && c.familyId === req.session.familyId);
+    if (!challenge) return { error: 404 };
+    for (const field of EDITABLE_CHALLENGE_FIELDS) {
+      if (req.body && Object.prototype.hasOwnProperty.call(req.body, field) && req.body[field] !== undefined) {
+        challenge[field] = req.body[field];
+      }
+    }
+    return { challenge };
+  });
+  if (result.error === 404) return res.status(404).json({ error: "Défi introuvable." });
+  res.json(result.challenge);
+});
+
+// Archiver un défi (il disparaît de l'espace enfant, l'historique des tentatives reste consultable)
+app.post("/api/parent/challenges/:id/archive", requireParent, async (req, res) => {
+  const result = await mutate((data) => {
+    const challenge = data.challenges.find((c) => c.id === req.params.id && c.familyId === req.session.familyId);
+    if (!challenge) return { error: 404 };
+    challenge.status = "archive";
+    return { challenge };
+  });
+  if (result.error === 404) return res.status(404).json({ error: "Défi introuvable." });
+  res.json(result.challenge);
+});
+
+// Réactiver un défi archivé
+app.post("/api/parent/challenges/:id/reactivate", requireParent, async (req, res) => {
+  const result = await mutate((data) => {
+    const challenge = data.challenges.find((c) => c.id === req.params.id && c.familyId === req.session.familyId);
+    if (!challenge) return { error: 404 };
+    challenge.status = "actif";
+    return { challenge };
+  });
+  if (result.error === 404) return res.status(404).json({ error: "Défi introuvable." });
+  res.json(result.challenge);
+});
+
+// Réinitialiser les tentatives d'un défi (utile en test, ou si le parent veut redonner une chance
+// complète à l'enfant). Les anciennes tentatives restent archivées dans l'historique — on ne les
+// supprime jamais — mais elles ne comptent plus dans le quota "maxAttempts" du défi.
+app.post("/api/parent/challenges/:id/reset-attempts", requireParent, async (req, res) => {
+  const result = await mutate((data) => {
+    const challenge = data.challenges.find((c) => c.id === req.params.id && c.familyId === req.session.familyId);
+    if (!challenge) return { error: 404 };
+    challenge.resetAt = new Date().toISOString();
+    if (challenge.status === "reussi" || challenge.status === "echoue") challenge.status = "actif";
+    return { challenge };
+  });
+  if (result.error === 404) return res.status(404).json({ error: "Défi introuvable." });
+  res.json(result.challenge);
+});
+
 function enrichChallenge(db, challenge) {
   const child = db.children.find((c) => c.id === challenge.childId);
   const book = db.books.find((b) => b.id === challenge.bookId);
   const reward = db.rewards.find((r) => r.id === challenge.rewardId);
-  const attempts = db.quiz_attempts.filter((a) => a.challengeId === challenge.id);
+  // Si le défi a été réinitialisé (resetAttempts), on ignore les tentatives antérieures
+  // pour le calcul du quota / cooldown, tout en gardant l'historique visible en base.
+  const attempts = db.quiz_attempts
+    .filter((a) => a.challengeId === challenge.id)
+    .filter((a) => !challenge.resetAt || new Date(a.startedAt) >= new Date(challenge.resetAt));
   const bestScore = attempts.reduce((max, a) => (a.score != null && a.score > max ? a.score : max), -1);
   const lastAttempt = attempts.slice().sort((a, b) => new Date(b.startedAt) - new Date(a.startedAt))[0] || null;
   return {
@@ -330,7 +392,9 @@ app.post("/api/child/challenges/:challengeId/start", requireChild, async (req, r
   if (!challenge) return res.status(404).json({ error: "Défi introuvable." });
   if (challenge.status !== "actif") return res.status(400).json({ error: "Ce défi n'est plus actif." });
 
-  const existingAttempts = db.quiz_attempts.filter((a) => a.challengeId === challenge.id);
+  const existingAttempts = db.quiz_attempts
+    .filter((a) => a.challengeId === challenge.id)
+    .filter((a) => !challenge.resetAt || new Date(a.startedAt) >= new Date(challenge.resetAt));
   if (existingAttempts.length >= challenge.maxAttempts) {
     return res.status(403).json({ error: "Nombre maximal de tentatives atteint pour ce défi." });
   }

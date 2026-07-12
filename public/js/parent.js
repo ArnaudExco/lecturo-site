@@ -72,11 +72,81 @@ function challengeCardHtml(c) {
     <div class="progress-track mb-8"><div class="progress-fill" style="width:${progressPct}%;"></div></div>
     <div class="flex-between muted" style="font-size:.82rem;">
       <span>Meilleur score : ${c.bestScore != null ? c.bestScore + '/' + c.totalQuestions : '—'} (seuil ${c.passThreshold}/${c.totalQuestions})</span>
-      <span>${c.attemptsCount} tentative(s)</span>
+      <span>${c.attemptsCount}/${c.maxAttempts} tentative(s)</span>
     </div>
     <div class="muted mt-8" style="font-size:.82rem;">Récompense : ${c.reward ? c.reward.title : '—'} · Échéance : ${c.deadline ? new Date(c.deadline).toLocaleDateString('fr-FR') : '—'}</div>
-    <button class="btn btn-outline btn-block mt-16" onclick="switchTab('attempts'); setTimeout(()=>filterAttemptsByChallenge('${c.id}'),0)">Voir les tentatives</button>
+    <div class="grid" style="grid-template-columns:1fr 1fr;gap:8px;margin-top:16px;">
+      <button class="btn btn-outline" style="padding:8px;font-size:.82rem;" onclick="switchTab('attempts'); setTimeout(()=>filterAttemptsByChallenge('${c.id}'),0)">Tentatives</button>
+      <button class="btn btn-outline" style="padding:8px;font-size:.82rem;" onclick="openEditChallenge('${c.id}')">Modifier</button>
+      <button class="btn btn-outline" style="padding:8px;font-size:.82rem;" onclick="resetChallengeAttempts('${c.id}')">Réinitialiser tentatives</button>
+      ${c.status === 'archive'
+        ? `<button class="btn btn-outline" style="padding:8px;font-size:.82rem;" onclick="reactivateChallenge('${c.id}')">Réactiver</button>`
+        : `<button class="btn btn-outline" style="padding:8px;font-size:.82rem;" onclick="archiveChallenge('${c.id}')">Archiver</button>`}
+    </div>
   </div>`;
+}
+
+async function archiveChallenge(id) {
+  if (!confirm("Archiver ce défi ? Il disparaîtra de l'espace de l'enfant (l'historique reste consultable).")) return;
+  await API.post(`/api/parent/challenges/${id}/archive`);
+  await refreshAll();
+  renderDashboard();
+}
+async function reactivateChallenge(id) {
+  await API.post(`/api/parent/challenges/${id}/reactivate`);
+  await refreshAll();
+  renderDashboard();
+}
+async function resetChallengeAttempts(id) {
+  if (!confirm("Réinitialiser les tentatives de ce défi ? L'enfant pourra recommencer immédiatement, sans attendre le délai. L'historique existant reste consultable dans l'onglet Tentatives.")) return;
+  await API.post(`/api/parent/challenges/${id}/reset-attempts`);
+  await refreshAll();
+  renderDashboard();
+}
+
+function openEditChallenge(id) {
+  const c = STATE.challenges.find((x) => x.id === id);
+  if (!c) return;
+  const modal = document.getElementById('attemptDetailModal');
+  modal.innerHTML = `
+    <div style="position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:50;display:flex;justify-content:center;align-items:flex-start;padding:40px 16px;overflow:auto;" onclick="if(event.target===this) closeAttemptDetail()">
+      <div style="background:var(--bg);border-radius:20px;max-width:480px;width:100%;padding:28px;">
+        <div class="flex-between mb-16">
+          <h3 style="margin:0;">Modifier le défi</h3>
+          <button class="btn btn-outline" onclick="closeAttemptDetail()">Fermer</button>
+        </div>
+        <div id="editError"></div>
+        <div class="grid grid-2">
+          <div class="field"><label>Nombre de questions</label><input type="number" id="ecTotal" value="${c.totalQuestions}" min="10" max="40"></div>
+          <div class="field"><label>Score minimum</label><input type="number" id="ecThreshold" value="${c.passThreshold}" min="1" max="40"></div>
+        </div>
+        <div class="grid grid-2">
+          <div class="field"><label>Date limite</label><input type="date" id="ecDeadline" value="${c.deadline ? c.deadline.slice(0, 10) : ''}"></div>
+          <div class="field"><label>Tentatives maximum</label><input type="number" id="ecMaxAttempts" value="${c.maxAttempts}" min="1" max="10"></div>
+        </div>
+        <div class="field"><label>Délai entre deux tentatives (heures)</label><input type="number" id="ecCooldown" value="${c.cooldownHours}" min="0" max="240"></div>
+        <button class="btn btn-primary btn-block" onclick="saveEditChallenge('${c.id}')">Enregistrer</button>
+      </div>
+    </div>`;
+}
+
+async function saveEditChallenge(id) {
+  const errBox = document.getElementById('editError');
+  try {
+    const payload = {
+      totalQuestions: Number(document.getElementById('ecTotal').value),
+      passThreshold: Number(document.getElementById('ecThreshold').value),
+      deadline: document.getElementById('ecDeadline').value ? new Date(document.getElementById('ecDeadline').value).toISOString() : null,
+      maxAttempts: Number(document.getElementById('ecMaxAttempts').value),
+      cooldownHours: Number(document.getElementById('ecCooldown').value),
+    };
+    await api(`/api/parent/challenges/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
+    closeAttemptDetail();
+    await refreshAll();
+    renderDashboard();
+  } catch (e) {
+    errBox.innerHTML = `<div class="error-box">${e.message}</div>`;
+  }
 }
 
 // ---------------------------------------------------------------

@@ -1,10 +1,23 @@
-// Petit helper fetch commun (gère cookies de session + erreurs)
+// Petit helper fetch commun (gère cookies de session + erreurs + timeout)
 async function api(path, options = {}) {
-  const res = await fetch(path, {
-    credentials: "include",
-    headers: { "Content-Type": "application/json" },
-    ...options,
-  });
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 25000); // 25s (le plan gratuit Render peut être lent au réveil)
+  let res;
+  try {
+    res = await fetch(path, {
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      ...options,
+    });
+  } catch (e) {
+    if (e.name === "AbortError") {
+      throw new Error("Le serveur met trop de temps à répondre. Réessaie dans quelques secondes.");
+    }
+    throw new Error("Impossible de contacter le serveur. Vérifie ta connexion et réessaie.");
+  } finally {
+    clearTimeout(timeoutId);
+  }
   let data = null;
   try { data = await res.json(); } catch (e) { /* réponse vide */ }
   if (!res.ok) {
