@@ -1,35 +1,61 @@
-// Persistance simple par fichier JSON (suffisant pour le MVP).
-// Migration facile vers PostgreSQL/MongoDB plus tard (voir README).
-const fs = require("fs");
-const path = require("path");
+// Persistance PostgreSQL : toute la "base" est stockée comme un unique blob JSONB
+// (une seule ligne). Ce choix garde 100% de la logique métier existante (readDb/mutate
+// exposent la même API qu'auparavant), tout en donnant une vraie persistance durable —
+// contrairement au fichier local, qui disparaissait à chaque redéploiement sur Render.
+//
+// Migration vers un vrai schéma relationnel (une table par collection) recommandée
+// si le projet grandit au-delà d'une poignée de familles (voir README, section roadmap).
+const { Pool } = require("pg");
 
-const DB_PATH = path.join(__dirname, "..", "data", "db.json");
-
-function readDb() {
-  const raw = fs.readFileSync(DB_PATH, "utf-8");
-  return JSON.parse(raw);
+if (!process.env.DATABASE_URL) {
+  console.error("ERREUR FATALE : la variable d'environnement DATABASE_URL n'est pas définie.");
+  console.error("Voir README.md section 'Déploiement en production' pour la configuration.");
+  process.exit(1);
 }
 
-function writeDb(data) {
-  fs.writeFileSync(DB_PATH, JSON.stringify(data, null, 2), "utf-8");
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_URL.includes("localhost") ? false : { rejectUnauthorized: false },
+});
+
+async function ensureTable() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS app_state (
+      id INT PRIMARY KEY DEFAULT 1,
+      data JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      CONSTRAINT single_row CHECK (id = 1)
+    );
+  `);
 }
 
-// Écriture séquentielle simple (suffisant pour un MVP mono-instance).
+async function readDb() {
+  const { rows } = await pool.query("SELECT data FROM app_state WHERE id = 1");
+  if (rows.length === 0) return null;
+  return rows[0].data;
+}
+
+async function writeDb(data) {
+  await pool.query(
+    `INSERT INTO app_state (id, data, updated_at) VALUES (1, $1, now())
+     ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`,
+    [JSON.stringify(data)]
+  );
+}
+
+// Écriture séquentielle : chaque appel s'exécute après le précédent, mais un échec
+// ne bloque jamais les écritures suivantes (voir historique : c'était un bug corrigé
+// dans la version fichier, on garde le même garde-fou ici).
 let writeQueue = Promise.resolve();
 function mutate(fn) {
-  // Chaque appel s'exécute après le précédent, MAIS un échec ne doit jamais
-  // bloquer les écritures suivantes : sans ce garde-fou, une seule erreur
-  // (même mineure) cassait silencieusement toutes les sauvegardes futures
-  // pour le reste de la vie du process.
-  const result = writeQueue.then(() => {
-    const data = readDb();
-    const value = fn(data);
-    writeDb(data);
+  const result = writeQueue.then(async () => {
+    const data = await readDb();
+    const value = await fn(data);
+    await writeDb(data);
     return value;
   });
-  writeQueue = result.catch(() => {}); // la file continue même si CET appel a échoué
-  return result; // l'appelant voit bien l'échec réel de SON appel
+  writeQueue = result.catch(() => {});
+  return result;
 }
 
-
-module.exports = { readDb, writeDb, mutate, DB_PATH };
+module.exports = { readDb, writeDb, mutate, ensureTable, pool };

@@ -1,46 +1,72 @@
+require("dotenv").config();
 const express = require("express");
 require("express-async-errors");
-const session = require("express-session");
+const cookieParser = require("cookie-parser");
+const jwt = require("jsonwebtoken");
 const bcrypt = require("bcryptjs");
 const cors = require("cors");
 const path = require("path");
 const { v4: uuidv4 } = require("uuid");
 
-const { readDb, mutate, DB_PATH } = require("./lib/db");
+const { readDb, mutate, ensureTable, pool } = require("./lib/db");
 const { generateQuiz } = require("./lib/quizEngine");
-const fs = require("fs");
+const { seedContentIfEmpty } = require("./seed");
 
-// Auto-seed au premier démarrage (utile en déploiement : la base n'existe pas encore)
-if (!fs.existsSync(DB_PATH)) {
-  console.log("Aucune base trouvée, génération des données de démonstration...");
-  require("./seed.js");
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+  console.error("ERREUR FATALE : la variable d'environnement JWT_SECRET n'est pas définie.");
+  console.error("Génère-en une (ex: openssl rand -hex 32) et ajoute-la dans les variables d'environnement.");
+  process.exit(1);
 }
+const COOKIE_NAME = "lecturo_auth";
+const TOKEN_MAX_AGE_MS = 1000 * 60 * 60 * 24 * 90; // 90 jours
 
 const app = express();
 const PORT = process.env.PORT || 4000;
 
+// Nécessaire derrière le proxy HTTPS de Render pour que les cookies "secure" fonctionnent
+app.set("trust proxy", 1);
+
 app.use(cors({ origin: true, credentials: true }));
 app.use(express.json());
-app.use(
-  session({
-    secret: "lecturo-mvp-dev-secret-change-in-production",
-    resave: false,
-    saveUninitialized: false,
-    cookie: { httpOnly: true, maxAge: 1000 * 60 * 60 * 24 * 7 },
-  })
-);
+app.use(cookieParser());
 
 // ------------------------------------------------------------------
-// Middlewares d'authentification
+// Authentification par cookie JWT signé (stateless : survit aux redémarrages
+// et redéploiements du serveur, contrairement aux sessions en mémoire utilisées
+// dans la version précédente du MVP).
 // ------------------------------------------------------------------
+function setAuthCookie(res, payload) {
+  const token = jwt.sign(payload, JWT_SECRET, { expiresIn: "90d" });
+  res.cookie(COOKIE_NAME, token, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "lax",
+    maxAge: TOKEN_MAX_AGE_MS,
+  });
+}
+function clearAuthCookie(res) {
+  res.clearCookie(COOKIE_NAME);
+}
+function readAuth(req) {
+  const token = req.cookies && req.cookies[COOKIE_NAME];
+  if (!token) return null;
+  try {
+    return jwt.verify(token, JWT_SECRET);
+  } catch (e) {
+    return null;
+  }
+}
 function requireParent(req, res, next) {
-  if (!req.session.familyId) return res.status(401).json({ error: "Non authentifié (parent)." });
+  const auth = readAuth(req);
+  if (!auth || !auth.familyId) return res.status(401).json({ error: "Non authentifié (parent)." });
+  req.auth = auth;
   next();
 }
 function requireChild(req, res, next) {
-  if (!req.session.familyId || !req.session.childId) {
-    return res.status(401).json({ error: "Non authentifié (enfant)." });
-  }
+  const auth = readAuth(req);
+  if (!auth || !auth.familyId || !auth.childId) return res.status(401).json({ error: "Non authentifié (enfant)." });
+  req.auth = auth;
   next();
 }
 
@@ -48,13 +74,12 @@ function requireChild(req, res, next) {
 // AUTH
 // ------------------------------------------------------------------
 
-// Inscription d'un nouveau parent + création de la famille
 app.post("/api/auth/register", async (req, res) => {
   const { familyName, email, password, pin } = req.body || {};
   if (!familyName || !email || !password || !pin) {
     return res.status(400).json({ error: "Champs requis : familyName, email, password, pin." });
   }
-  const db = readDb();
+  const db = await readDb();
   if (db.families.find((f) => f.parentEmail.toLowerCase() === email.toLowerCase())) {
     return res.status(409).json({ error: "Un compte existe déjà avec cet email." });
   }
@@ -68,26 +93,24 @@ app.post("/api/auth/register", async (req, res) => {
     createdAt: new Date().toISOString(),
   };
   await mutate((data) => data.families.push(family));
-  req.session.familyId = family.id;
+  setAuthCookie(res, { familyId: family.id });
   res.json({ id: family.id, name: family.name, parentEmail: family.parentEmail });
 });
 
-// Connexion parent
-app.post("/api/auth/login", (req, res) => {
+app.post("/api/auth/login", async (req, res) => {
   const { email, password } = req.body || {};
-  const db = readDb();
+  const db = await readDb();
   const family = db.families.find((f) => f.parentEmail.toLowerCase() === (email || "").toLowerCase());
   if (!family || !bcrypt.compareSync(password || "", family.passwordHash)) {
     return res.status(401).json({ error: "Identifiants invalides." });
   }
-  req.session.familyId = family.id;
+  setAuthCookie(res, { familyId: family.id });
   res.json({ id: family.id, name: family.name, parentEmail: family.parentEmail });
 });
 
-// Étape 1 : vérifier le code PIN familial (écran de connexion enfant)
-app.post("/api/auth/family-pin", (req, res) => {
+app.post("/api/auth/family-pin", async (req, res) => {
   const { pin } = req.body || {};
-  const db = readDb();
+  const db = await readDb();
   const family = db.families.find((f) => f.pin === String(pin || ""));
   if (!family) return res.status(401).json({ error: "Code PIN invalide." });
   const children = db.children.filter((c) => c.familyId === family.id);
@@ -98,30 +121,33 @@ app.post("/api/auth/family-pin", (req, res) => {
   });
 });
 
-// Étape 2 : l'enfant choisit son profil
-app.post("/api/auth/child-login", (req, res) => {
+app.post("/api/auth/child-login", async (req, res) => {
   const { familyId, childId } = req.body || {};
-  const db = readDb();
+  const db = await readDb();
   const child = db.children.find((c) => c.id === childId && c.familyId === familyId);
   if (!child) return res.status(404).json({ error: "Profil enfant introuvable." });
-  req.session.familyId = familyId;
-  req.session.childId = childId;
+  setAuthCookie(res, { familyId, childId });
   res.json({ id: child.id, name: child.name, avatar: child.avatar });
 });
 
 app.post("/api/auth/logout", (req, res) => {
-  req.session.destroy(() => res.json({ ok: true }));
+  clearAuthCookie(res);
+  res.json({ ok: true });
 });
 
-app.get("/api/auth/me", (req, res) => {
-  const db = readDb();
-  if (req.session.childId) {
-    const child = db.children.find((c) => c.id === req.session.childId);
+app.get("/api/auth/me", async (req, res) => {
+  const auth = readAuth(req);
+  if (!auth) return res.json({ role: "guest" });
+  const db = await readDb();
+  if (auth.childId) {
+    const child = db.children.find((c) => c.id === auth.childId);
+    if (!child) return res.json({ role: "guest" });
     return res.json({ role: "child", child });
   }
-  if (req.session.familyId) {
-    const family = db.families.find((f) => f.id === req.session.familyId);
-    return res.json({ role: "parent", family: family && { id: family.id, name: family.name, parentEmail: family.parentEmail } });
+  if (auth.familyId) {
+    const family = db.families.find((f) => f.id === auth.familyId);
+    if (!family) return res.json({ role: "guest" });
+    return res.json({ role: "parent", family: { id: family.id, name: family.name, parentEmail: family.parentEmail } });
   }
   res.json({ role: "guest" });
 });
@@ -130,32 +156,32 @@ app.get("/api/auth/me", (req, res) => {
 // ESPACE PARENT
 // ------------------------------------------------------------------
 
-app.get("/api/parent/children", requireParent, (req, res) => {
-  const db = readDb();
-  res.json(db.children.filter((c) => c.familyId === req.session.familyId));
+app.get("/api/parent/children", requireParent, async (req, res) => {
+  const db = await readDb();
+  res.json(db.children.filter((c) => c.familyId === req.auth.familyId));
 });
 
 app.post("/api/parent/children", requireParent, async (req, res) => {
   const { name, age, avatar } = req.body || {};
   if (!name) return res.status(400).json({ error: "Le prénom de l'enfant est requis." });
-  const child = { id: "child-" + uuidv4(), familyId: req.session.familyId, name, age: age || null, avatar: avatar || "⭐", createdAt: new Date().toISOString() };
+  const child = { id: "child-" + uuidv4(), familyId: req.auth.familyId, name, age: age || null, avatar: avatar || "⭐", createdAt: new Date().toISOString() };
   await mutate((data) => data.children.push(child));
   res.json(child);
 });
 
-app.get("/api/parent/books", requireParent, (req, res) => {
-  const db = readDb();
+app.get("/api/parent/books", requireParent, async (req, res) => {
+  const db = await readDb();
   res.json(db.books);
 });
 
-app.get("/api/parent/rewards-catalog", requireParent, (req, res) => {
-  const db = readDb();
+app.get("/api/parent/rewards-catalog", requireParent, async (req, res) => {
+  const db = await readDb();
   res.json(db.rewardsCatalog);
 });
 
-app.get("/api/parent/rewards", requireParent, (req, res) => {
-  const db = readDb();
-  res.json(db.rewards.filter((r) => r.familyId === req.session.familyId));
+app.get("/api/parent/rewards", requireParent, async (req, res) => {
+  const db = await readDb();
+  res.json(db.rewards.filter((r) => r.familyId === req.auth.familyId));
 });
 
 app.post("/api/parent/rewards", requireParent, async (req, res) => {
@@ -163,7 +189,7 @@ app.post("/api/parent/rewards", requireParent, async (req, res) => {
   if (!title) return res.status(400).json({ error: "Le titre de la récompense est requis." });
   const reward = {
     id: "reward-" + uuidv4(),
-    familyId: req.session.familyId,
+    familyId: req.auth.familyId,
     catalogId: catalogId || null,
     title,
     type: type || "cadeau",
@@ -177,10 +203,9 @@ app.post("/api/parent/rewards", requireParent, async (req, res) => {
   res.json(reward);
 });
 
-// Marquer une récompense comme "remise" (le parent confirme l'avoir donnée)
 app.post("/api/parent/rewards/:id/mark-delivered", requireParent, async (req, res) => {
   const result = await mutate((data) => {
-    const reward = data.rewards.find((r) => r.id === req.params.id && r.familyId === req.session.familyId);
+    const reward = data.rewards.find((r) => r.id === req.params.id && r.familyId === req.auth.familyId);
     if (!reward) return null;
     reward.status = "remise";
     return reward;
@@ -189,11 +214,10 @@ app.post("/api/parent/rewards/:id/mark-delivered", requireParent, async (req, re
   res.json(result);
 });
 
-// Modifier une récompense existante (titre, type, valeur, conditions, image)
 const EDITABLE_REWARD_FIELDS = ["title", "type", "value", "imageUrl", "conditions"];
 app.patch("/api/parent/rewards/:id", requireParent, async (req, res) => {
   const result = await mutate((data) => {
-    const reward = data.rewards.find((r) => r.id === req.params.id && r.familyId === req.session.familyId);
+    const reward = data.rewards.find((r) => r.id === req.params.id && r.familyId === req.auth.familyId);
     if (!reward) return { error: 404 };
     for (const field of EDITABLE_REWARD_FIELDS) {
       if (req.body && Object.prototype.hasOwnProperty.call(req.body, field) && req.body[field] !== undefined) {
@@ -206,18 +230,17 @@ app.patch("/api/parent/rewards/:id", requireParent, async (req, res) => {
   res.json(result.reward);
 });
 
-// Créer un défi (challenge)
 app.post("/api/parent/challenges", requireParent, async (req, res) => {
   const { childId, bookId, totalQuestions, passThreshold, deadline, maxAttempts, cooldownHours, rewardId } = req.body || {};
-  const db = readDb();
-  const child = db.children.find((c) => c.id === childId && c.familyId === req.session.familyId);
+  const db = await readDb();
+  const child = db.children.find((c) => c.id === childId && c.familyId === req.auth.familyId);
   const book = db.books.find((b) => b.id === bookId);
   if (!child) return res.status(400).json({ error: "Enfant invalide." });
   if (!book) return res.status(400).json({ error: "Livre invalide." });
 
   const challenge = {
     id: "challenge-" + uuidv4(),
-    familyId: req.session.familyId,
+    familyId: req.auth.familyId,
     childId,
     bookId,
     totalQuestions: totalQuestions || book.defaultQuizSize || 20,
@@ -233,20 +256,17 @@ app.post("/api/parent/challenges", requireParent, async (req, res) => {
   res.json(challenge);
 });
 
-app.get("/api/parent/challenges", requireParent, (req, res) => {
-  const db = readDb();
-  const challenges = db.challenges.filter((c) => c.familyId === req.session.familyId);
+app.get("/api/parent/challenges", requireParent, async (req, res) => {
+  const db = await readDb();
+  const challenges = db.challenges.filter((c) => c.familyId === req.auth.familyId);
   const enriched = challenges.map((c) => enrichChallenge(db, c));
   res.json(enriched);
 });
 
-// Modifier un défi existant (seuls les champs fournis sont mis à jour).
-// Ne permet pas de changer le nombre de questions déjà tirées d'une tentative en cours,
-// seulement les paramètres du défi lui-même (seuil, échéance, tentatives, cooldown, récompense).
 const EDITABLE_CHALLENGE_FIELDS = ["passThreshold", "deadline", "maxAttempts", "cooldownHours", "rewardId", "totalQuestions"];
 app.patch("/api/parent/challenges/:id", requireParent, async (req, res) => {
   const result = await mutate((data) => {
-    const challenge = data.challenges.find((c) => c.id === req.params.id && c.familyId === req.session.familyId);
+    const challenge = data.challenges.find((c) => c.id === req.params.id && c.familyId === req.auth.familyId);
     if (!challenge) return { error: 404 };
     for (const field of EDITABLE_CHALLENGE_FIELDS) {
       if (req.body && Object.prototype.hasOwnProperty.call(req.body, field) && req.body[field] !== undefined) {
@@ -259,10 +279,9 @@ app.patch("/api/parent/challenges/:id", requireParent, async (req, res) => {
   res.json(result.challenge);
 });
 
-// Archiver un défi (il disparaît de l'espace enfant, l'historique des tentatives reste consultable)
 app.post("/api/parent/challenges/:id/archive", requireParent, async (req, res) => {
   const result = await mutate((data) => {
-    const challenge = data.challenges.find((c) => c.id === req.params.id && c.familyId === req.session.familyId);
+    const challenge = data.challenges.find((c) => c.id === req.params.id && c.familyId === req.auth.familyId);
     if (!challenge) return { error: 404 };
     challenge.status = "archive";
     return { challenge };
@@ -271,10 +290,9 @@ app.post("/api/parent/challenges/:id/archive", requireParent, async (req, res) =
   res.json(result.challenge);
 });
 
-// Réactiver un défi archivé
 app.post("/api/parent/challenges/:id/reactivate", requireParent, async (req, res) => {
   const result = await mutate((data) => {
-    const challenge = data.challenges.find((c) => c.id === req.params.id && c.familyId === req.session.familyId);
+    const challenge = data.challenges.find((c) => c.id === req.params.id && c.familyId === req.auth.familyId);
     if (!challenge) return { error: 404 };
     challenge.status = "actif";
     return { challenge };
@@ -283,12 +301,9 @@ app.post("/api/parent/challenges/:id/reactivate", requireParent, async (req, res
   res.json(result.challenge);
 });
 
-// Réinitialiser les tentatives d'un défi (utile en test, ou si le parent veut redonner une chance
-// complète à l'enfant). Les anciennes tentatives restent archivées dans l'historique — on ne les
-// supprime jamais — mais elles ne comptent plus dans le quota "maxAttempts" du défi.
 app.post("/api/parent/challenges/:id/reset-attempts", requireParent, async (req, res) => {
   const result = await mutate((data) => {
-    const challenge = data.challenges.find((c) => c.id === req.params.id && c.familyId === req.session.familyId);
+    const challenge = data.challenges.find((c) => c.id === req.params.id && c.familyId === req.auth.familyId);
     if (!challenge) return { error: 404 };
     challenge.resetAt = new Date().toISOString();
     if (challenge.status === "reussi" || challenge.status === "echoue") challenge.status = "actif";
@@ -298,12 +313,9 @@ app.post("/api/parent/challenges/:id/reset-attempts", requireParent, async (req,
   res.json(result.challenge);
 });
 
-// Supprimer définitivement un défi. Refusé s'il a déjà des tentatives enregistrées
-// (on ne veut jamais perdre l'historique d'une tentative réelle) — dans ce cas,
-// on suggère l'archivage à la place.
 app.delete("/api/parent/challenges/:id", requireParent, async (req, res) => {
-  const db = readDb();
-  const challenge = db.challenges.find((c) => c.id === req.params.id && c.familyId === req.session.familyId);
+  const db = await readDb();
+  const challenge = db.challenges.find((c) => c.id === req.params.id && c.familyId === req.auth.familyId);
   if (!challenge) return res.status(404).json({ error: "Défi introuvable." });
   const hasAttempts = db.quiz_attempts.some((a) => a.challengeId === challenge.id);
   if (hasAttempts) {
@@ -321,8 +333,6 @@ function enrichChallenge(db, challenge) {
   const child = db.children.find((c) => c.id === challenge.childId);
   const book = db.books.find((b) => b.id === challenge.bookId);
   const reward = db.rewards.find((r) => r.id === challenge.rewardId);
-  // Si le défi a été réinitialisé (resetAttempts), on ignore les tentatives antérieures
-  // pour le calcul du quota / cooldown, tout en gardant l'historique visible en base.
   const attempts = db.quiz_attempts
     .filter((a) => a.challengeId === challenge.id)
     .filter((a) => !challenge.resetAt || new Date(a.startedAt) >= new Date(challenge.resetAt));
@@ -339,11 +349,10 @@ function enrichChallenge(db, challenge) {
   };
 }
 
-// Historique des tentatives (filtrable par enfant / défi)
-app.get("/api/parent/attempts", requireParent, (req, res) => {
-  const db = readDb();
+app.get("/api/parent/attempts", requireParent, async (req, res) => {
+  const db = await readDb();
   const { childId, challengeId } = req.query;
-  const familyChallengeIds = new Set(db.challenges.filter((c) => c.familyId === req.session.familyId).map((c) => c.id));
+  const familyChallengeIds = new Set(db.challenges.filter((c) => c.familyId === req.auth.familyId).map((c) => c.id));
   let attempts = db.quiz_attempts.filter((a) => familyChallengeIds.has(a.challengeId));
   if (childId) attempts = attempts.filter((a) => a.childId === childId);
   if (challengeId) attempts = attempts.filter((a) => a.challengeId === challengeId);
@@ -375,27 +384,24 @@ function summarizeAttempt(a) {
   };
 }
 
-// Détail complet d'une tentative (y compris non terminée)
-app.get("/api/parent/attempts/:id", requireParent, (req, res) => {
-  const db = readDb();
-  const familyChallengeIds = new Set(db.challenges.filter((c) => c.familyId === req.session.familyId).map((c) => c.id));
+app.get("/api/parent/attempts/:id", requireParent, async (req, res) => {
+  const db = await readDb();
+  const familyChallengeIds = new Set(db.challenges.filter((c) => c.familyId === req.auth.familyId).map((c) => c.id));
   const attempt = db.quiz_attempts.find((a) => a.id === req.params.id && familyChallengeIds.has(a.challengeId));
   if (!attempt) return res.status(404).json({ error: "Tentative introuvable." });
-  res.json(attempt); // vue parent = accès complet (questions, réponses, corrections, explications)
+  res.json(attempt);
 });
 
 // ------------------------------------------------------------------
 // ESPACE ENFANT
 // ------------------------------------------------------------------
 
-// Défi(s) courant(s) de l'enfant connecté
-app.get("/api/child/challenges", requireChild, (req, res) => {
-  const db = readDb();
-  const challenges = db.challenges.filter((c) => c.childId === req.session.childId && c.status === "actif");
+app.get("/api/child/challenges", requireChild, async (req, res) => {
+  const db = await readDb();
+  const challenges = db.challenges.filter((c) => c.childId === req.auth.childId && c.status === "actif");
   res.json(
     challenges.map((c) => {
       const enriched = enrichChallenge(db, c);
-      // L'enfant ne doit pas voir les réponses correctes ni la banque complète
       return {
         id: enriched.id,
         book: enriched.book,
@@ -413,18 +419,17 @@ app.get("/api/child/challenges", requireChild, (req, res) => {
   );
 });
 
-app.get("/api/child/rewards", requireChild, (req, res) => {
-  const db = readDb();
-  const childChallenges = db.challenges.filter((c) => c.childId === req.session.childId);
+app.get("/api/child/rewards", requireChild, async (req, res) => {
+  const db = await readDb();
+  const childChallenges = db.challenges.filter((c) => c.childId === req.auth.childId);
   const rewardIds = new Set(childChallenges.map((c) => c.rewardId).filter(Boolean));
   const rewards = db.rewards.filter((r) => rewardIds.has(r.id) && (r.status === "debloquee" || r.status === "remise"));
   res.json(rewards);
 });
 
-// Démarrer une nouvelle tentative de quiz pour un défi
 app.post("/api/child/challenges/:challengeId/start", requireChild, async (req, res) => {
-  const db = readDb();
-  const challenge = db.challenges.find((c) => c.id === req.params.challengeId && c.childId === req.session.childId);
+  const db = await readDb();
+  const challenge = db.challenges.find((c) => c.id === req.params.challengeId && c.childId === req.auth.childId);
   if (!challenge) return res.status(404).json({ error: "Défi introuvable." });
   if (challenge.status !== "actif") return res.status(400).json({ error: "Ce défi n'est plus actif." });
 
@@ -442,7 +447,6 @@ app.post("/api/child/challenges/:challengeId/start", requireChild, async (req, r
       return res.status(403).json({ error: `Il faut encore attendre environ ${remaining}h avant une nouvelle tentative.` });
     }
   }
-  // Reprise d'une tentative en cours si elle existe déjà
   const inProgress = existingAttempts.find((a) => ["en_cours", "interrompu"].includes(a.status));
   if (inProgress) {
     return res.json(toChildAttemptView(inProgress));
@@ -455,7 +459,7 @@ app.post("/api/child/challenges/:challengeId/start", requireChild, async (req, r
   const attempt = {
     id: "attempt-" + uuidv4(),
     challengeId: challenge.id,
-    childId: req.session.childId,
+    childId: req.auth.childId,
     bookId: challenge.bookId,
     startedAt: new Date().toISOString(),
     lastActivityAt: new Date().toISOString(),
@@ -465,7 +469,6 @@ app.post("/api/child/challenges/:challengeId/start", requireChild, async (req, r
     score: null,
     passed: null,
     durationSeconds: null,
-    // Question posées, avec correction : reste strictement côté serveur (jamais renvoyé en une fois à l'enfant)
     questions: quizQuestions,
     answers: quizQuestions.map((q) => ({
       questionId: q.questionId,
@@ -480,7 +483,6 @@ app.post("/api/child/challenges/:challengeId/start", requireChild, async (req, r
   res.json(toChildAttemptView(attempt));
 });
 
-// Vue "enfant" d'une tentative : jamais la bonne réponse avant la fin
 function toChildAttemptView(attempt) {
   return {
     id: attempt.id,
@@ -500,11 +502,10 @@ function toChildAttemptView(attempt) {
   };
 }
 
-// Enregistrer une réponse (sauvegarde automatique à chaque question)
 app.post("/api/child/attempts/:id/answer", requireChild, async (req, res) => {
   const { questionIndex, choiceIndex, timeSpentSeconds } = req.body || {};
   const result = await mutate((data) => {
-    const attempt = data.quiz_attempts.find((a) => a.id === req.params.id && a.childId === req.session.childId);
+    const attempt = data.quiz_attempts.find((a) => a.id === req.params.id && a.childId === req.auth.childId);
     if (!attempt) return { error: 404 };
     if (!["en_cours", "interrompu"].includes(attempt.status)) return { error: 400 };
     const q = attempt.questions[questionIndex];
@@ -526,10 +527,9 @@ app.post("/api/child/attempts/:id/answer", requireChild, async (req, res) => {
   res.json({ ok: true });
 });
 
-// Terminer la tentative -> calcule le score, débloque (ou non) la récompense
 app.post("/api/child/attempts/:id/finish", requireChild, async (req, res) => {
   const result = await mutate((data) => {
-    const attempt = data.quiz_attempts.find((a) => a.id === req.params.id && a.childId === req.session.childId);
+    const attempt = data.quiz_attempts.find((a) => a.id === req.params.id && a.childId === req.auth.childId);
     if (!attempt) return { error: 404 };
     const challenge = data.challenges.find((c) => c.id === attempt.challengeId);
 
@@ -565,10 +565,9 @@ app.post("/api/child/attempts/:id/finish", requireChild, async (req, res) => {
   });
 });
 
-// Abandon explicite d'une tentative (l'enfant quitte avant la fin)
 app.post("/api/child/attempts/:id/abandon", requireChild, async (req, res) => {
   await mutate((data) => {
-    const attempt = data.quiz_attempts.find((a) => a.id === req.params.id && a.childId === req.session.childId);
+    const attempt = data.quiz_attempts.find((a) => a.id === req.params.id && a.childId === req.auth.childId);
     if (attempt && ["en_cours", "interrompu"].includes(attempt.status)) {
       attempt.status = "abandonne";
       attempt.finishedAt = new Date().toISOString();
@@ -581,7 +580,7 @@ app.post("/api/child/attempts/:id/abandon", requireChild, async (req, res) => {
 // Nettoyage automatique : quiz "en_cours" inactifs depuis longtemps -> "interrompu"
 // ------------------------------------------------------------------
 async function sweepStaleAttempts() {
-  const STALE_MS = 1000 * 60 * 60 * 6; // 6h d'inactivité
+  const STALE_MS = 1000 * 60 * 60 * 6;
   await mutate((data) => {
     const now = Date.now();
     for (const a of data.quiz_attempts) {
@@ -598,15 +597,20 @@ setInterval(sweepStaleAttempts, 1000 * 60 * 30);
 // ------------------------------------------------------------------
 app.use(express.static(path.join(__dirname, "..", "public")));
 
-// Gestionnaire d'erreurs global : garantit qu'une erreur inattendue renvoie
-// toujours une réponse propre (jamais une requête qui reste "en attente"
-// côté navigateur, ce qui provoquait auparavant des faux "Erreur de sauvegarde").
 app.use((err, req, res, next) => {
   console.error("Erreur serveur non gérée :", err);
   if (res.headersSent) return next(err);
   res.status(500).json({ error: "Erreur serveur temporaire. Réessaie dans un instant." });
 });
 
-app.listen(PORT, () => {
-  console.log(`Lecturo (site de validation de lecture) — API + frontend sur http://localhost:${PORT}`);
+async function start() {
+  await ensureTable();
+  await seedContentIfEmpty();
+  app.listen(PORT, () => {
+    console.log(`Lecturo — API + frontend sur http://localhost:${PORT}`);
+  });
+}
+start().catch((err) => {
+  console.error("Échec du démarrage :", err);
+  process.exit(1);
 });
