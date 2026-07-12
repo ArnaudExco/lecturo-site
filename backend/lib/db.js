@@ -17,13 +17,19 @@ function writeDb(data) {
 // Écriture séquentielle simple (suffisant pour un MVP mono-instance).
 let writeQueue = Promise.resolve();
 function mutate(fn) {
-  writeQueue = writeQueue.then(() => {
+  // Chaque appel s'exécute après le précédent, MAIS un échec ne doit jamais
+  // bloquer les écritures suivantes : sans ce garde-fou, une seule erreur
+  // (même mineure) cassait silencieusement toutes les sauvegardes futures
+  // pour le reste de la vie du process.
+  const result = writeQueue.then(() => {
     const data = readDb();
-    const result = fn(data);
+    const value = fn(data);
     writeDb(data);
-    return result;
+    return value;
   });
-  return writeQueue;
+  writeQueue = result.catch(() => {}); // la file continue même si CET appel a échoué
+  return result; // l'appelant voit bien l'échec réel de SON appel
 }
+
 
 module.exports = { readDb, writeDb, mutate, DB_PATH };

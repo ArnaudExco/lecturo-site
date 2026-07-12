@@ -125,16 +125,25 @@ async function selectChoice(idx) {
   q.choiceIndex = idx;
   document.querySelectorAll('.quiz-choice').forEach((btn, i) => btn.classList.toggle('selected', i === idx));
   document.getElementById('nextBtn').disabled = false;
+  await saveAnswer(currentIndex, idx);
+}
+
+async function saveAnswer(questionIndex, choiceIndex, attempt = 1) {
   const indicator = document.getElementById('saveIndicator');
-  indicator.textContent = 'Enregistrement…';
+  if (indicator) indicator.textContent = 'Enregistrement…';
   const timeSpent = Math.round((Date.now() - questionStartTime) / 1000);
   try {
     await API.post(`/api/child/attempts/${currentAttempt.id}/answer`, {
-      questionIndex: currentIndex, choiceIndex: idx, timeSpentSeconds: timeSpent,
+      questionIndex, choiceIndex, timeSpentSeconds: timeSpent,
     });
-    indicator.textContent = '✓ Enregistré';
+    if (indicator) indicator.textContent = '✓ Enregistré';
   } catch (e) {
-    indicator.textContent = 'Erreur de sauvegarde';
+    if (attempt < 3) {
+      // Nouvelle tentative automatique (réseau instable / serveur qui se réveille)
+      await new Promise((r) => setTimeout(r, 1000));
+      return saveAnswer(questionIndex, choiceIndex, attempt + 1);
+    }
+    if (indicator) indicator.textContent = "⚠ Non sauvegardé, réessaie";
   }
 }
 

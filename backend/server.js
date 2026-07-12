@@ -1,4 +1,5 @@
 const express = require("express");
+require("express-async-errors");
 const session = require("express-session");
 const bcrypt = require("bcryptjs");
 const cors = require("cors");
@@ -496,6 +497,15 @@ setInterval(sweepStaleAttempts, 1000 * 60 * 30);
 // Fichiers statiques (frontend) + démarrage
 // ------------------------------------------------------------------
 app.use(express.static(path.join(__dirname, "..", "public")));
+
+// Gestionnaire d'erreurs global : garantit qu'une erreur inattendue renvoie
+// toujours une réponse propre (jamais une requête qui reste "en attente"
+// côté navigateur, ce qui provoquait auparavant des faux "Erreur de sauvegarde").
+app.use((err, req, res, next) => {
+  console.error("Erreur serveur non gérée :", err);
+  if (res.headersSent) return next(err);
+  res.status(500).json({ error: "Erreur serveur temporaire. Réessaie dans un instant." });
+});
 
 app.listen(PORT, () => {
   console.log(`Lecturo (site de validation de lecture) — API + frontend sur http://localhost:${PORT}`);
