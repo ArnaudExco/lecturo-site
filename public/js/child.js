@@ -2,6 +2,8 @@ let CHILD = null;
 let currentAttempt = null; // vue "enfant" retournée par /start
 let currentIndex = 0;
 let questionStartTime = null;
+let quizTimerInterval = null;
+const QUESTION_TIME_LIMIT = 60; // secondes
 
 async function boot() {
   try {
@@ -120,7 +122,10 @@ function renderQuizQuestion() {
     <div class="mb-16">
       <div class="flex-between muted mb-8" style="font-size:.82rem;">
         <span>Question ${currentIndex + 1} / ${currentAttempt.questions.length}</span>
-        <span id="saveIndicator"></span>
+        <span class="flex gap-8">
+          <span id="timerDisplay" style="font-weight:700;">1:00</span>
+          <span id="saveIndicator"></span>
+        </span>
       </div>
       <div class="progress-track"><div class="progress-fill" style="width:${pct}%;"></div></div>
     </div>
@@ -138,6 +143,37 @@ function renderQuizQuestion() {
         </button>
       </div>
     </div>`;
+
+  startQuestionTimer();
+}
+
+function startQuestionTimer() {
+  stopQuestionTimer();
+  let remaining = QUESTION_TIME_LIMIT;
+  const display = document.getElementById('timerDisplay');
+  updateTimerDisplay(display, remaining);
+  quizTimerInterval = setInterval(() => {
+    remaining--;
+    updateTimerDisplay(document.getElementById('timerDisplay'), remaining);
+    if (remaining <= 0) {
+      stopQuestionTimer();
+      nextQuestion(); // passe à la question suivante (ou termine si c'était la dernière)
+    }
+  }, 1000);
+}
+
+function stopQuestionTimer() {
+  if (quizTimerInterval) {
+    clearInterval(quizTimerInterval);
+    quizTimerInterval = null;
+  }
+}
+
+function updateTimerDisplay(el, seconds) {
+  if (!el) return;
+  const s = Math.max(0, seconds);
+  el.textContent = `0:${String(s).padStart(2, '0')}`;
+  el.style.color = s <= 10 ? 'var(--danger)' : 'var(--ink-light)';
 }
 
 async function selectChoice(idx) {
@@ -172,6 +208,7 @@ function prevQuestion() {
 }
 
 async function nextQuestion() {
+  stopQuestionTimer();
   if (currentIndex < currentAttempt.questions.length - 1) {
     currentIndex++;
     renderQuizQuestion();

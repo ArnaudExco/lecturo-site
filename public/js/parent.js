@@ -430,6 +430,8 @@ async function markRewardDelivered(id) {
 // ---------------------------------------------------------------
 // ENFANTS
 // ---------------------------------------------------------------
+const AVATAR_CHOICES = ["⭐", "🦊", "🐱", "🐶", "🐼", "🦁", "🐨", "🐸", "🦄", "🐧", "🦋", "🐢", "🐰", "🦉", "🐬", "🌸", "🌈", "⚡", "🚀", "🎨"];
+
 function renderChildren() {
   const el = document.getElementById('tab-children');
   el.innerHTML = `
@@ -439,11 +441,30 @@ function renderChildren() {
         <h4 style="margin-top:0;">Ajouter un enfant</h4>
         <div class="field"><label>Prénom</label><input id="newChildName" type="text"></div>
         <div class="field"><label>Âge</label><input id="newChildAge" type="number" min="6" max="17"></div>
-        <div class="field"><label>Avatar (emoji)</label><input id="newChildAvatar" type="text" value="⭐" maxlength="2"></div>
-        <button class="btn btn-primary btn-block" onclick="addChild()">Ajouter</button>
+        <div class="field">
+          <label>Avatar</label>
+          <input id="newChildAvatar" type="hidden" value="${AVATAR_CHOICES[0]}">
+          <div id="avatarPicker" style="display:flex;flex-wrap:wrap;gap:8px;">
+            ${AVATAR_CHOICES.map((a, i) => `
+              <button type="button" class="avatar-choice" data-avatar="${a}" onclick="selectAvatar('${a}')"
+                style="font-size:1.5rem;width:44px;height:44px;border-radius:12px;border:2px solid ${i === 0 ? 'var(--primary)' : 'var(--border)'};background:${i === 0 ? '#FFF6F0' : 'var(--card)'};cursor:pointer;">${a}</button>
+            `).join('')}
+          </div>
+        </div>
+        <button class="btn btn-primary btn-block mt-16" onclick="addChild()">Ajouter</button>
       </div>
     </div>`;
 }
+
+function selectAvatar(avatar) {
+  document.getElementById('newChildAvatar').value = avatar;
+  document.querySelectorAll('.avatar-choice').forEach((btn) => {
+    const selected = btn.dataset.avatar === avatar;
+    btn.style.borderColor = selected ? 'var(--primary)' : 'var(--border)';
+    btn.style.background = selected ? '#FFF6F0' : 'var(--card)';
+  });
+}
+
 async function addChild() {
   const name = document.getElementById('newChildName').value.trim();
   if (!name) return;

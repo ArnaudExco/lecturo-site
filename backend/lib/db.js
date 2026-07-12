@@ -13,8 +13,20 @@ if (!process.env.DATABASE_URL) {
   process.exit(1);
 }
 
+// On retire sslmode de la chaîne de connexion pour éviter toute ambiguïté avec la
+// config `ssl` explicite ci-dessous (source du warning de dépréciation vu sur Render).
+function stripSslMode(connectionString) {
+  try {
+    const url = new URL(connectionString);
+    url.searchParams.delete("sslmode");
+    return url.toString();
+  } catch (e) {
+    return connectionString; // format inattendu : on laisse tel quel plutôt que de casser le démarrage
+  }
+}
+
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
+  connectionString: stripSslMode(process.env.DATABASE_URL),
   ssl: process.env.DATABASE_URL.includes("localhost") ? false : { rejectUnauthorized: false },
 });
 
